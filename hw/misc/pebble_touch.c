@@ -1,8 +1,9 @@
 /*
  * Pebble Touch Controller
  *
- * Simple touch input device for Pebble generic machines (Emery, Gabbro).
- * Receives mouse events from QemuConsole and provides touch coordinates.
+ * Simple touch input device for Pebble generic machines. Receives mouse
+ * events from QemuConsole and provides touch coordinates, in pixels of the
+ * geometry the display uses.
  *
  * Registers (0x1000 region):
  *   0x00 STATE   - Bit 0: finger down
@@ -16,10 +17,12 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
+#include "hw/display/pebble_display.h"
 #include "ui/console.h"
 #include "ui/input.h"
 
@@ -47,8 +50,7 @@ struct PblTouch {
     uint32_t intctrl;
     uint32_t intstat;
 
-    uint32_t display_w;
-    uint32_t display_h;
+    DeviceState *display;
 
     QemuInputHandlerState *input_handler;
 };
@@ -77,10 +79,13 @@ static void pbl_touch_input_event(DeviceState *dev, QemuConsole *src,
         }
     } else if (evt->type == INPUT_EVENT_KIND_ABS) {
         InputMoveEvent *move = evt->u.abs.data;
+        uint32_t width, height;
+
+        pebble_display_get_size(s->display, &width, &height);
         if (move->axis == INPUT_AXIS_X) {
-            s->x = move->value * s->display_w / INPUT_EVENT_ABS_MAX;
+            s->x = move->value * width / INPUT_EVENT_ABS_MAX;
         } else if (move->axis == INPUT_AXIS_Y) {
-            s->y = move->value * s->display_h / INPUT_EVENT_ABS_MAX;
+            s->y = move->value * height / INPUT_EVENT_ABS_MAX;
         }
         if (s->state) {
             s->intstat |= INT_TOUCH_EVENT;
@@ -154,6 +159,11 @@ static void pbl_touch_realize(DeviceState *dev, Error **errp)
 {
     PblTouch *s = PEBBLE_TOUCH(dev);
 
+    if (!s->display) {
+        error_setg(errp, "pebble-touch: no display");
+        return;
+    }
+
     s->input_handler = qemu_input_handler_register(dev,
                                                     &pbl_touch_input_handler);
     qemu_input_handler_activate(s->input_handler);
@@ -181,8 +191,8 @@ static void pbl_touch_reset(DeviceState *dev)
 }
 
 static const Property pbl_touch_properties[] = {
-    DEFINE_PROP_UINT32("display-width", PblTouch, display_w, 200),
-    DEFINE_PROP_UINT32("display-height", PblTouch, display_h, 228),
+    DEFINE_PROP_LINK("display", PblTouch, display, TYPE_PEBBLE_DISPLAY,
+                     DeviceState *),
 };
 
 static void pbl_touch_class_init(ObjectClass *klass, const void *data)

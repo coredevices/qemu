@@ -50,9 +50,9 @@
 #include "hw/qdev-properties.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
+#include "hw/display/pebble_display.h"
 #include "pebble_sunlight.h"
 
-#define TYPE_PEBBLE_DISPLAY "pebble-display"
 OBJECT_DECLARE_SIMPLE_TYPE(PblDisplay, PEBBLE_DISPLAY)
 
 /* Register offsets */
@@ -381,6 +381,15 @@ static void pbl_display_apply_geometry(PblDisplay *s)
 
     pbl_display_set_geometry(s, s->new_width, s->new_height, s->new_format,
                              s->new_round_mask, s->new_mask);
+}
+
+void pebble_display_get_size(DeviceState *dev, uint32_t *width,
+                             uint32_t *height)
+{
+    PblDisplay *s = PEBBLE_DISPLAY(dev);
+
+    *width = s->width;
+    *height = s->height;
 }
 
 static void pbl_display_set_machine_geometry(PblDisplay *s)

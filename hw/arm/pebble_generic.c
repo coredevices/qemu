@@ -34,6 +34,7 @@
 #include "exec/cpu-common.h"
 #include "qom/object.h"
 #include "hw/arm/pebble_generic.h"
+#include "hw/display/pebble_display.h"
 #include "hw/misc/pebble_null_input.h"
 #include "pebble_control.h"
 
@@ -244,6 +245,7 @@ static void pbl_generic_init(MachineState *machine)
     }
 
     /* === Display === */
+    DeviceState *display;
     {
         DeviceState *dev = qdev_new(TYPE_PEBBLE_DISPLAY);
         SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
@@ -256,6 +258,7 @@ static void pbl_generic_init(MachineState *machine)
         sysbus_mmio_map(sbd, 0, PBL_DISPLAY_BASE);     /* registers */
         sysbus_mmio_map(sbd, 1, PBL_DISPLAY_FB_BASE);   /* framebuffer */
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(armv7m, PBL_IRQ_DISPLAY));
+        display = dev;
     }
 
     /* === External Flash (XIP) === */
@@ -286,13 +289,13 @@ static void pbl_generic_init(MachineState *machine)
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(armv7m, PBL_IRQ_GPIO));
     }
 
-    /* === Touch Controller (Emery/Gabbro only) === */
+    /* === Touch Controller === */
     if (cfg->has_touch) {
         DeviceState *dev = qdev_new(TYPE_PEBBLE_TOUCH);
         SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
-        qdev_prop_set_uint32(dev, "display-width", cfg->display_width);
-        qdev_prop_set_uint32(dev, "display-height", cfg->display_height);
+        object_property_set_link(OBJECT(dev), "display", OBJECT(display),
+                                 &error_fatal);
 
         sysbus_realize_and_unref(sbd, &error_fatal);
         sysbus_mmio_map(sbd, 0, PBL_TOUCH_BASE);
@@ -304,7 +307,7 @@ static void pbl_generic_init(MachineState *machine)
         qdev_realize_and_unref(dev, NULL, &error_fatal);
     }
 
-    /* === Audio DAC (Emery/Flint) === */
+    /* === Audio DAC === */
     if (cfg->has_audio) {
         DeviceState *dev = qdev_new(TYPE_PEBBLE_AUDIO);
         SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
