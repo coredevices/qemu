@@ -22,6 +22,7 @@
 #define PBL_BOARD_ID_FLINT   1
 #define PBL_BOARD_ID_EMERY   2
 #define PBL_BOARD_ID_GABBRO  3
+#define PBL_BOARD_ID_PEBBLE  4
 
 /* ===== Peripheral type names ===== */
 #define TYPE_PEBBLE_SIMPLE_UART   "pebble-simple-uart"
@@ -38,6 +39,10 @@
 #define PBL_EXTFLASH_BASE       0x10000000
 #define PBL_SRAM_BASE           0x20000000
 #define PBL_PSRAM_BASE          0x60000000
+
+/* Up to the peripherals, and to the end of the external RAM region */
+#define PBL_SRAM_MAX_SIZE       (PBL_UART0_BASE - PBL_SRAM_BASE)
+#define PBL_PSRAM_MAX_SIZE      (0xA0000000ULL - PBL_PSRAM_BASE)
 
 #define PBL_UART0_BASE          0x40000000
 #define PBL_UART1_BASE          0x40001000
@@ -81,12 +86,13 @@ typedef enum {
     PBL_BOARD_FLINT,
     PBL_BOARD_EMERY,
     PBL_BOARD_GABBRO,
+    PBL_BOARD_PEBBLE,
 } PblBoardType;
 
 typedef struct {
     const char *name;
     const char *desc;
-    const char *cpu_type;
+    const char *cpu_types[3]; /* the first is the default */
     PblBoardType board_type;
     uint32_t board_id;
     uint32_t flash_size;      /* bytes */
@@ -114,8 +120,8 @@ struct PblGenericMachineState {
 
     ARMv7MState armv7m;
     MemoryRegion flash;
-    MemoryRegion sram;
     MemoryRegion psram;
+    uint64_t psram_size;
 
     Clock *sysclk;
     Clock *refclk;
