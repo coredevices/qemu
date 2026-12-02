@@ -5,9 +5,15 @@
  * Uses simple custom MMIO peripherals instead of MCU-specific emulation.
  *
  * Machine types:
+ *   pebble         - Cortex-M4 or Cortex-M33 (-cpu), 512KB RAM (-m),
+ *                    no PSRAM (psram-size), 4MB flash
  *   pebble-emery   - Cortex-M33, 512KB RAM, 16MB PSRAM, 4MB flash
  *   pebble-flint   - Cortex-M4, 256KB RAM, 4MB flash
  *   pebble-gabbro  - Cortex-M33, 512KB RAM, 16MB PSRAM, 4MB flash
+ *
+ * pebble has every peripheral, and leaves the CPU, the memory and the
+ * display geometry to the firmware's board: it suits any watch. The others
+ * are those of one watch each, for firmware that predates it.
  *
  * Copyright (c) 2026 Core Devices LLC
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -16,6 +22,7 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "hw/arm/armv7m.h"
 #include "hw/arm/boot.h"
@@ -40,10 +47,28 @@
 
 /* ===== Board configurations ===== */
 
+static const PblGenericBoardConfig board_cfg_pebble = {
+    .name          = "pebble",
+    .desc          = "Pebble (Cortex-M4 or Cortex-M33)",
+    .cpu_types     = { ARM_CPU_TYPE_NAME("cortex-m33"),
+                       ARM_CPU_TYPE_NAME("cortex-m4") },
+    .board_type    = PBL_BOARD_PEBBLE,
+    .board_id      = PBL_BOARD_ID_PEBBLE,
+    .flash_size    = 4 * MiB,
+    .ram_size      = 512 * KiB,
+    .sysclk_frq    = PBL_SYSCLK_FRQ,
+    .display_width = 200,
+    .display_height = 228,
+    .display_bpp   = 8,
+    .display_round = false,
+    .has_touch     = true,
+    .has_audio     = true,
+};
+
 static const PblGenericBoardConfig board_cfg_emery = {
     .name          = "pebble-emery",
     .desc          = "Pebble Emery (obelix, Cortex-M33)",
-    .cpu_type      = ARM_CPU_TYPE_NAME("cortex-m33"),
+    .cpu_types     = { ARM_CPU_TYPE_NAME("cortex-m33") },
     .board_type    = PBL_BOARD_EMERY,
     .board_id      = PBL_BOARD_ID_EMERY,
     .flash_size    = 4 * MiB,
@@ -61,7 +86,7 @@ static const PblGenericBoardConfig board_cfg_emery = {
 static const PblGenericBoardConfig board_cfg_flint = {
     .name          = "pebble-flint",
     .desc          = "Pebble Flint (asterix, Cortex-M4)",
-    .cpu_type      = ARM_CPU_TYPE_NAME("cortex-m4"),
+    .cpu_types     = { ARM_CPU_TYPE_NAME("cortex-m4") },
     .board_type    = PBL_BOARD_FLINT,
     .board_id      = PBL_BOARD_ID_FLINT,
     .flash_size    = 4 * MiB,
@@ -78,7 +103,7 @@ static const PblGenericBoardConfig board_cfg_flint = {
 static const PblGenericBoardConfig board_cfg_gabbro = {
     .name          = "pebble-gabbro",
     .desc          = "Pebble Gabbro (getafix, Cortex-M33)",
-    .cpu_type      = ARM_CPU_TYPE_NAME("cortex-m33"),
+    .cpu_types     = { ARM_CPU_TYPE_NAME("cortex-m33") },
     .board_type    = PBL_BOARD_GABBRO,
     .board_id      = PBL_BOARD_ID_GABBRO,
     .flash_size    = 4 * MiB,
@@ -116,15 +141,25 @@ static void pbl_generic_init(MachineState *machine)
     memory_region_set_readonly(&s->flash, true);
     memory_region_add_subregion(system_memory, PBL_FLASH_BASE, &s->flash);
 
-    /* SRAM */
-    memory_region_init_ram(&s->sram, NULL, "pebble.sram",
-                           cfg->ram_size, &error_fatal);
-    memory_region_add_subregion(system_memory, PBL_SRAM_BASE, &s->sram);
+    /* SRAM, sized with -m */
+    if (machine->ram_size > PBL_SRAM_MAX_SIZE) {
+        error_report("pebble: SRAM of %" PRIu64 " bytes does not fit; "
+                     "the maximum is %" PRIu64, (uint64_t)machine->ram_size,
+                     (uint64_t)PBL_SRAM_MAX_SIZE);
+        exit(1);
+    }
+    memory_region_add_subregion(system_memory, PBL_SRAM_BASE, machine->ram);
 
-    /* PSRAM */
-    if (cfg->psram_size) {
+    /* PSRAM, sized with the psram-size property */
+    if (s->psram_size > PBL_PSRAM_MAX_SIZE) {
+        error_report("pebble: PSRAM of %" PRIu64 " bytes does not fit; "
+                     "the maximum is %" PRIu64, s->psram_size,
+                     (uint64_t)PBL_PSRAM_MAX_SIZE);
+        exit(1);
+    }
+    if (s->psram_size) {
         memory_region_init_ram(&s->psram, NULL, "pebble.psram",
-                               cfg->psram_size, &error_fatal);
+                               s->psram_size, &error_fatal);
         memory_region_add_subregion(system_memory, PBL_PSRAM_BASE, &s->psram);
     }
 
@@ -139,7 +174,7 @@ static void pbl_generic_init(MachineState *machine)
      * uxCriticalNesting via portCLEAR_INTERRUPT_MASK_FROM_ISR.
      */
     qdev_prop_set_uint8(armv7m, "num-prio-bits", 3);
-    qdev_prop_set_string(armv7m, "cpu-type", cfg->cpu_type);
+    qdev_prop_set_string(armv7m, "cpu-type", machine->cpu_type);
     qdev_connect_clock_in(armv7m, "cpuclk", s->sysclk);
     qdev_connect_clock_in(armv7m, "refclk", s->refclk);
     qdev_prop_set_bit(armv7m, "enable-bitband", true);
@@ -356,6 +391,31 @@ static void pbl_generic_init(MachineState *machine)
 
 /* ===== Machine class hierarchy ===== */
 
+static void pbl_generic_get_psram_size(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    PblGenericMachineState *s = PBL_GENERIC_MACHINE(obj);
+
+    visit_type_size(v, name, &s->psram_size, errp);
+}
+
+static void pbl_generic_set_psram_size(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    PblGenericMachineState *s = PBL_GENERIC_MACHINE(obj);
+
+    visit_type_size(v, name, &s->psram_size, errp);
+}
+
+static void pbl_generic_instance_init(Object *obj)
+{
+    PblGenericMachineState *s = PBL_GENERIC_MACHINE(obj);
+
+    s->psram_size = PBL_GENERIC_MACHINE_GET_CLASS(obj)->board_cfg->psram_size;
+}
+
 static void pbl_generic_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -363,53 +423,29 @@ static void pbl_generic_class_init(ObjectClass *oc, const void *data)
     mc->init = pbl_generic_init;
     mc->max_cpus = 1;
     mc->ignore_memory_transaction_failures = true;
+    mc->default_ram_id = "pebble.sram";
+
+    object_class_property_add(oc, "psram-size", "size",
+                              pbl_generic_get_psram_size,
+                              pbl_generic_set_psram_size, NULL, NULL);
+    object_class_property_set_description(oc, "psram-size",
+                                          "Size of the PSRAM, 0 for none");
 }
 
-static void pbl_emery_class_init(ObjectClass *oc, const void *data)
+static void pbl_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
     PblGenericMachineClass *pmc = PBL_GENERIC_MACHINE_CLASS(oc);
-    static const char * const valid_cpu_types[] = {
-        ARM_CPU_TYPE_NAME("cortex-m33"),
-        NULL
-    };
+    const PblGenericBoardConfig *cfg = data;
 
-    mc->desc = board_cfg_emery.desc;
-    mc->default_cpu_type = board_cfg_emery.cpu_type;
-    mc->valid_cpu_types = valid_cpu_types;
-    pmc->board_cfg = &board_cfg_emery;
-    machine_add_audiodev_property(mc);
-}
-
-static void pbl_flint_class_init(ObjectClass *oc, const void *data)
-{
-    MachineClass *mc = MACHINE_CLASS(oc);
-    PblGenericMachineClass *pmc = PBL_GENERIC_MACHINE_CLASS(oc);
-    static const char * const valid_cpu_types[] = {
-        ARM_CPU_TYPE_NAME("cortex-m4"),
-        NULL
-    };
-
-    mc->desc = board_cfg_flint.desc;
-    mc->default_cpu_type = board_cfg_flint.cpu_type;
-    mc->valid_cpu_types = valid_cpu_types;
-    pmc->board_cfg = &board_cfg_flint;
-    machine_add_audiodev_property(mc);
-}
-
-static void pbl_gabbro_class_init(ObjectClass *oc, const void *data)
-{
-    MachineClass *mc = MACHINE_CLASS(oc);
-    PblGenericMachineClass *pmc = PBL_GENERIC_MACHINE_CLASS(oc);
-    static const char * const valid_cpu_types[] = {
-        ARM_CPU_TYPE_NAME("cortex-m33"),
-        NULL
-    };
-
-    mc->desc = board_cfg_gabbro.desc;
-    mc->default_cpu_type = board_cfg_gabbro.cpu_type;
-    mc->valid_cpu_types = valid_cpu_types;
-    pmc->board_cfg = &board_cfg_gabbro;
+    mc->desc = cfg->desc;
+    mc->default_cpu_type = cfg->cpu_types[0];
+    mc->valid_cpu_types = cfg->cpu_types;
+    mc->default_ram_size = cfg->ram_size;
+    pmc->board_cfg = cfg;
+    if (cfg->has_audio) {
+        machine_add_audiodev_property(mc);
+    }
 }
 
 /* ===== Type registration ===== */
@@ -420,33 +456,42 @@ static const TypeInfo pbl_generic_info = {
     .abstract      = true,
     .instance_size = sizeof(PblGenericMachineState),
     .class_size    = sizeof(PblGenericMachineClass),
+    .instance_init = pbl_generic_instance_init,
     .class_init    = pbl_generic_class_init,
 };
 
-static const TypeInfo pbl_emery_info = {
-    .name          = MACHINE_TYPE_NAME("pebble-emery"),
-    .parent        = TYPE_PBL_GENERIC_MACHINE,
-    .class_init    = pbl_emery_class_init,
-};
-
-static const TypeInfo pbl_flint_info = {
-    .name          = MACHINE_TYPE_NAME("pebble-flint"),
-    .parent        = TYPE_PBL_GENERIC_MACHINE,
-    .class_init    = pbl_flint_class_init,
-};
-
-static const TypeInfo pbl_gabbro_info = {
-    .name          = MACHINE_TYPE_NAME("pebble-gabbro"),
-    .parent        = TYPE_PBL_GENERIC_MACHINE,
-    .class_init    = pbl_gabbro_class_init,
+static const TypeInfo pbl_machine_infos[] = {
+    {
+        .name          = MACHINE_TYPE_NAME("pebble"),
+        .parent        = TYPE_PBL_GENERIC_MACHINE,
+        .class_init    = pbl_machine_class_init,
+        .class_data    = &board_cfg_pebble,
+    },
+    {
+        .name          = MACHINE_TYPE_NAME("pebble-emery"),
+        .parent        = TYPE_PBL_GENERIC_MACHINE,
+        .class_init    = pbl_machine_class_init,
+        .class_data    = &board_cfg_emery,
+    },
+    {
+        .name          = MACHINE_TYPE_NAME("pebble-flint"),
+        .parent        = TYPE_PBL_GENERIC_MACHINE,
+        .class_init    = pbl_machine_class_init,
+        .class_data    = &board_cfg_flint,
+    },
+    {
+        .name          = MACHINE_TYPE_NAME("pebble-gabbro"),
+        .parent        = TYPE_PBL_GENERIC_MACHINE,
+        .class_init    = pbl_machine_class_init,
+        .class_data    = &board_cfg_gabbro,
+    },
 };
 
 static void pbl_generic_machine_init(void)
 {
     type_register_static(&pbl_generic_info);
-    type_register_static(&pbl_emery_info);
-    type_register_static(&pbl_flint_info);
-    type_register_static(&pbl_gabbro_info);
+    type_register_static_array(pbl_machine_infos,
+                               ARRAY_SIZE(pbl_machine_infos));
 }
 
 type_init(pbl_generic_machine_init)
