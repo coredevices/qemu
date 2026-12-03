@@ -8,18 +8,28 @@
  *
  * Two MMIO regions:
  *   Region 0 (4K): Control registers
- *   Region 1 (up to 128K): Framebuffer pixel data
+ *   Region 1 (4M): Framebuffer pixel data
  *
- * Supported formats:
- *   1bpp - monochrome (1 bit per pixel, MSB first, row-major)
- *   8bpp - ARGB2222 (2 bits A, 2 bits R, 3 bits G, 2 bits B)
+ * Formats, by their FORMAT value. Rows are row-major, and pixels smaller than a
+ * byte start from its least significant bits:
+ *    1 - monochrome, 1 bit per pixel, set for white, rows padded to 32 bits
+ *    2 - L2, 2-bit gray
+ *    3 - XRGB1111, 4 bits per pixel: R in bit 2, G in bit 1, B in bit 0
+ *    4 - L4, 4-bit gray
+ *    8 - XRGB2222, 8 bits per pixel: R in bits 5-4, G in 3-2, B in 1-0
+ *    9 - L8, 8-bit gray
+ *   10 - I8, 8-bit index into the PALETTE
+ *   16 - RGB565, little-endian
+ *   17 - RGB565, big-endian
+ *   24 - RGB888, blue in the first byte
+ *   32 - XRGB8888, little-endian
  *
  * Control Registers:
  *   0x00 CTRL       - Bit 0: enable, Bit 1: update request (write-1-to-set)
  *   0x04 STATUS     - Bit 0: busy (always 0 in QEMU)
  *   0x08 WIDTH      - Display width in pixels
  *   0x0C HEIGHT     - Display height in pixels
- *   0x10 FORMAT     - Bits per pixel
+ *   0x10 FORMAT     - Pixel format, from the list above
  *   0x14 FLAGS      - Bit 0: round mask
  *   0x18 BRIGHTNESS - Backlight brightness 0-255
  *   0x1C INTSTAT    - Bit 0: update complete (write-1-to-clear)
@@ -27,11 +37,14 @@
  *   0x24 BL_RED     - RGB backlight red channel 0-255 (default 255)
  *   0x28 BL_GREEN   - RGB backlight green channel 0-255 (default 255)
  *   0x2C BL_BLUE    - RGB backlight blue channel 0-255 (default 255)
+ *   0x30 PITCH      - Bytes from one row to the next, 0 for the smallest the
+ *                     format takes, with rows of monochrome padded to 32 bits
  *   0x400 MASK      - Round mask: pixels hidden at each end of every row of
  *                     the top half, one byte per row, mirrored in the bottom
  *                     half (512 bytes, little-endian words)
+ *   0x800 PALETTE   - XRGB8888 colors of the 256 indexes of I8
  *
- * WIDTH, HEIGHT, FORMAT, FLAGS and MASK read the geometry in use, the
+ * WIDTH, HEIGHT, FORMAT, FLAGS, PITCH and MASK read the geometry in use, the
  * machine's size and format, unmasked, until the firmware sets its own: writes
  * made while the display is disabled take effect when it is enabled, if the
  * framebuffer fits the region, and are dropped otherwise. A reset restores the
@@ -68,8 +81,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(PblDisplay, PEBBLE_DISPLAY)
 #define DISP_BL_RED     0x24
 #define DISP_BL_GREEN   0x28
 #define DISP_BL_BLUE    0x2C
+#define DISP_PITCH      0x30
 #define DISP_MASK       0x400
 #define MASK_SIZE       512
+#define DISP_PALETTE    0x800
+#define PALETTE_SIZE    256
 
 /* CTRL bits */
 #define CTRL_ENABLE     (1 << 0)
@@ -81,12 +97,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(PblDisplay, PEBBLE_DISPLAY)
 /* FLAGS bits */
 #define FLAG_ROUND      (1 << 0)
 
-/* Display format constants */
-#define FMT_1BPP  1
-#define FMT_8BPP  8
+/* Pixel formats */
+#define FMT_MONO            1
+#define FMT_L2              2
+#define FMT_XRGB1111        3
+#define FMT_L4              4
+#define FMT_XRGB2222        8
+#define FMT_L8              9
+#define FMT_I8              10
+#define FMT_RGB565          16
+#define FMT_RGB565_BE       17
+#define FMT_RGB888          24
+#define FMT_XRGB8888        32
 
-/* Size of the framebuffer region */
-#define FB_REGION_SIZE (128 * 1024)
+/* Size of the framebuffer region: the largest display in the largest format */
+#define FB_REGION_SIZE (4 * 1024 * 1024)
 
 /* Transflective LCD ambient-reflectance floor (0-255). Sets the visible
  * brightness when the RGB backlight is fully off, matching a Pebble's
@@ -101,19 +126,20 @@ struct PblDisplay {
     QemuConsole *con;
     qemu_irq irq;
 
-    /* Framebuffer backing store (written by guest, read by display update) */
+    /* Framebuffer, RAM the guest writes and the display update reads */
     uint8_t *fb;
     uint32_t fb_size;
 
     /* Machine geometry (set via properties before realize) */
     uint32_t cfg_width;
     uint32_t cfg_height;
-    uint32_t cfg_format;    /* bpp: 1 or 8 */
+    uint32_t cfg_format;
 
     /* Geometry in use */
     uint32_t width;
     uint32_t height;
     uint32_t format;
+    uint32_t pitch;
     bool round_mask;
     uint8_t mask[MASK_SIZE];
 
@@ -121,8 +147,11 @@ struct PblDisplay {
     uint32_t new_width;
     uint32_t new_height;
     uint32_t new_format;
+    uint32_t new_pitch;
     bool new_round_mask;
     uint8_t new_mask[MASK_SIZE];
+
+    uint32_t palette[PALETTE_SIZE];
 
     /* Registers */
     uint32_t ctrl;
@@ -150,16 +179,116 @@ static void pbl_display_update_irq(PblDisplay *s)
                  (s->intstat & INT_UPDATE_DONE));
 }
 
-/* Convert ARGB2222 byte to RGB888 components */
-static void argb2222_to_rgb(uint8_t pixel, uint8_t *r, uint8_t *g, uint8_t *b)
+static uint32_t pbl_display_format_bits(uint32_t format)
 {
-    /* PebbleOS GColor8: A: bits 7-6, R: bits 5-4, G: bits 3-2, B: bits 1-0 */
-    *r = (pixel >> 4) & 0x3;
-    *r = (*r << 6) | (*r << 4) | (*r << 2) | *r;  /* expand 2->8 bits */
-    *g = (pixel >> 2) & 0x3;
-    *g = (*g << 6) | (*g << 4) | (*g << 2) | *g;
-    *b = pixel & 0x3;
-    *b = (*b << 6) | (*b << 4) | (*b << 2) | *b;
+    switch (format) {
+    case FMT_MONO:
+        return 1;
+    case FMT_L2:
+        return 2;
+    case FMT_XRGB1111:
+    case FMT_L4:
+        return 4;
+    case FMT_XRGB2222:
+    case FMT_L8:
+    case FMT_I8:
+        return 8;
+    case FMT_RGB565:
+    case FMT_RGB565_BE:
+        return 16;
+    case FMT_RGB888:
+        return 24;
+    case FMT_XRGB8888:
+        return 32;
+    default:
+        return 0;
+    }
+}
+
+static uint32_t pbl_display_min_pitch(uint32_t width, uint32_t format)
+{
+    return (width * pbl_display_format_bits(format) + 7) / 8;
+}
+
+/* The pitch in use for the one the firmware asks for */
+static uint32_t pbl_display_pitch(uint32_t width, uint32_t format,
+                                  uint32_t pitch)
+{
+    if (pitch != 0) {
+        return pitch;
+    }
+    if (format == FMT_MONO) {
+        return ((width + 31) / 32) * 4;
+    }
+    return pbl_display_min_pitch(width, format);
+}
+
+/* A 2-bit channel of each color, in the panel's colors with sunlight */
+static void pbl_display_rgb222(PblDisplay *s, uint8_t r2, uint8_t g2,
+                               uint8_t b2, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    if (s->sunlight) {
+        pebble_sunlight_correct(r2, g2, b2, r, g, b);
+    } else {
+        *r = r2 * 0x55;
+        *g = g2 * 0x55;
+        *b = b2 * 0x55;
+    }
+}
+
+/* Any format but monochrome */
+static void pbl_display_read_pixel(PblDisplay *s, uint32_t x, uint32_t y,
+                                   uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    const uint32_t bits = pbl_display_format_bits(s->format);
+    const uint8_t *p = &s->fb[y * s->pitch + x * bits / 8];
+    const uint32_t shift = (x * bits) % 8;
+    uint32_t v;
+
+    switch (s->format) {
+    case FMT_L2:
+        *r = *g = *b = ((*p >> shift) & 0x3) * 0x55;
+        break;
+    case FMT_L4:
+        *r = *g = *b = ((*p >> shift) & 0xF) * 0x11;
+        break;
+    case FMT_XRGB1111:
+        v = *p >> shift;
+        pbl_display_rgb222(s, (v >> 2) & 1 ? 3 : 0, (v >> 1) & 1 ? 3 : 0,
+                           v & 1 ? 3 : 0, r, g, b);
+        break;
+    case FMT_XRGB2222:
+        pbl_display_rgb222(s, (*p >> 4) & 0x3, (*p >> 2) & 0x3, *p & 0x3,
+                           r, g, b);
+        break;
+    case FMT_L8:
+        *r = *g = *b = *p;
+        break;
+    case FMT_I8:
+        v = s->palette[*p];
+        *r = v >> 16;
+        *g = v >> 8;
+        *b = v;
+        break;
+    case FMT_RGB565:
+    case FMT_RGB565_BE:
+        v = s->format == FMT_RGB565 ? lduw_le_p(p) : lduw_be_p(p);
+        *r = ((v >> 11) & 0x1F) * 255 / 31;
+        *g = ((v >> 5) & 0x3F) * 255 / 63;
+        *b = (v & 0x1F) * 255 / 31;
+        break;
+    case FMT_RGB888:
+        *b = p[0];
+        *g = p[1];
+        *r = p[2];
+        break;
+    default:
+        v = ldl_le_p(p);
+        *r = v >> 16;
+        *g = v >> 8;
+        *b = v;
+        break;
+    }
 }
 
 static bool pixel_in_round_mask(PblDisplay *s, int x, int y)
@@ -224,32 +353,23 @@ static void pbl_display_update(void *opaque)
             if (s->round_mask &&
                 !pixel_in_round_mask(s, src_x, y)) {
                 r = g = b = 0;
-            } else if (s->format == FMT_1BPP) {
-                /* 1bpp: LSB first, rows padded to 32-bit boundary */
-                uint32_t row_bytes = ((s->width + 31) / 32) * 4;
-                uint32_t byte_idx = y * row_bytes + src_x / 8;
+            } else if (s->format == FMT_MONO) {
+                /* LSB first, rows padded to 32-bit boundary */
+                uint32_t byte_idx = y * s->pitch + src_x / 8;
                 uint32_t bit_idx = src_x & 7;  /* LSB first */
                 bool on = (s->fb[byte_idx] >> bit_idx) & 1;
                 /* on=1 means white pixel, on=0 means black in PebbleOS 1bpp */
                 uint8_t level = on ? (s->brightness ? s->brightness : 0xFF) : 0;
                 r = g = b = level;
             } else {
-                /* 8bpp ARGB2222 */
-                uint32_t idx = y * s->width + src_x;
-                uint8_t raw = s->fb[idx];
-                if (s->sunlight) {
-                    pebble_sunlight_correct((raw >> 4) & 0x3,
-                                            (raw >> 2) & 0x3,
-                                            raw & 0x3, &r, &g, &b);
-                } else {
-                    argb2222_to_rgb(raw, &r, &g, &b);
-                }
+                pbl_display_read_pixel(s, src_x, y, &r, &g, &b);
             }
 
             /* Assume a "sunlit" display would always be fully lit */
             if (!s->sunlight) {
-                /* Apply brightness scaling for 8bpp */
-                if (s->format == FMT_8BPP && s->brightness < 255 && s->brightness > 0) {
+                /* Apply brightness scaling, as monochrome has done already */
+                if (s->format != FMT_MONO && s->brightness < 255 &&
+                    s->brightness > 0) {
                     r = (uint8_t)((uint32_t)r * s->brightness / 255);
                     g = (uint8_t)((uint32_t)g * s->brightness / 255);
                     b = (uint8_t)((uint32_t)b * s->brightness / 255);
@@ -322,36 +442,30 @@ static const GraphicHwOps pbl_display_ops = {
 
 /* === Geometry === */
 
-static uint32_t pbl_display_fb_size(uint32_t width, uint32_t height,
-                                    uint32_t format)
-{
-    if (format == FMT_1BPP) {
-        return ((width + 31) / 32) * 4 * height;
-    }
-    return width * height;  /* 8bpp = 1 byte per pixel */
-}
-
 static bool pbl_display_geometry_valid(uint32_t width, uint32_t height,
-                                       uint32_t format)
+                                       uint32_t format, uint32_t pitch)
 {
-    return (format == FMT_1BPP || format == FMT_8BPP) &&
+    return pbl_display_format_bits(format) != 0 &&
            width > 0 && height > 0 && width <= 1024 &&
            height <= 2 * MASK_SIZE &&
-           pbl_display_fb_size(width, height, format) <= FB_REGION_SIZE;
+           (pitch == 0 || pitch >= pbl_display_min_pitch(width, format)) &&
+           (uint64_t)pbl_display_pitch(width, format, pitch) * height <=
+               FB_REGION_SIZE;
 }
 
 static void pbl_display_set_geometry(PblDisplay *s, uint32_t width,
                                      uint32_t height, uint32_t format,
-                                     bool round_mask, const uint8_t *mask)
+                                     uint32_t pitch, bool round_mask,
+                                     const uint8_t *mask)
 {
     memcpy(s->mask, mask, MASK_SIZE);
     memcpy(s->new_mask, mask, MASK_SIZE);
     s->width = s->new_width = width;
     s->height = s->new_height = height;
     s->format = s->new_format = format;
+    s->pitch = s->new_pitch = pbl_display_pitch(width, format, pitch);
     s->round_mask = s->new_round_mask = round_mask;
-    s->fb_size = pbl_display_fb_size(width, height, format);
-    s->fb = g_realloc(s->fb, s->fb_size);
+    s->fb_size = s->pitch * height;
     memset(s->fb, 0, s->fb_size);
     /* The UI resizes the console, as it may only do it from its own thread */
     s->resize = true;
@@ -361,26 +475,31 @@ static void pbl_display_set_geometry(PblDisplay *s, uint32_t width,
 static void pbl_display_apply_geometry(PblDisplay *s)
 {
     if (s->new_width == s->width && s->new_height == s->height &&
-        s->new_format == s->format && s->new_round_mask == s->round_mask &&
+        s->new_format == s->format &&
+        pbl_display_pitch(s->new_width, s->new_format, s->new_pitch) ==
+            s->pitch &&
+        s->new_round_mask == s->round_mask &&
         memcmp(s->new_mask, s->mask, MASK_SIZE) == 0) {
         return;
     }
 
     if (!pbl_display_geometry_valid(s->new_width, s->new_height,
-                                    s->new_format)) {
+                                    s->new_format, s->new_pitch)) {
         qemu_log_mask(LOG_GUEST_ERROR,
-                      "pebble-display: unsupported geometry %ux%u, %u bpp\n",
-                      s->new_width, s->new_height, s->new_format);
+                      "pebble-display: unsupported geometry %ux%u, format %u, "
+                      "pitch %u\n", s->new_width, s->new_height,
+                      s->new_format, s->new_pitch);
         s->new_width = s->width;
         s->new_height = s->height;
         s->new_format = s->format;
+        s->new_pitch = s->pitch;
         s->new_round_mask = s->round_mask;
         memcpy(s->new_mask, s->mask, MASK_SIZE);
         return;
     }
 
     pbl_display_set_geometry(s, s->new_width, s->new_height, s->new_format,
-                             s->new_round_mask, s->new_mask);
+                             s->new_pitch, s->new_round_mask, s->new_mask);
 }
 
 void pebble_display_get_size(DeviceState *dev, uint32_t *width,
@@ -397,7 +516,7 @@ static void pbl_display_set_machine_geometry(PblDisplay *s)
     static const uint8_t no_mask[MASK_SIZE];
 
     pbl_display_set_geometry(s, s->cfg_width, s->cfg_height, s->cfg_format,
-                             false, no_mask);
+                             0, false, no_mask);
 }
 
 /* === Control register access === */
@@ -411,6 +530,10 @@ static uint64_t pbl_display_regs_read(void *opaque, hwaddr offset,
         return ldl_le_p(&s->mask[offset - DISP_MASK]);
     }
 
+    if (offset >= DISP_PALETTE && offset < DISP_PALETTE + PALETTE_SIZE * 4) {
+        return s->palette[(offset - DISP_PALETTE) / 4];
+    }
+
     switch (offset) {
     case DISP_CTRL:
         return s->ctrl;
@@ -422,6 +545,8 @@ static uint64_t pbl_display_regs_read(void *opaque, hwaddr offset,
         return s->height;
     case DISP_FORMAT:
         return s->format;
+    case DISP_PITCH:
+        return s->pitch;
     case DISP_FLAGS:
         return s->round_mask ? FLAG_ROUND : 0;
     case DISP_BRIGHTNESS:
@@ -459,6 +584,12 @@ static void pbl_display_regs_write(void *opaque, hwaddr offset,
         return;
     }
 
+    if (offset >= DISP_PALETTE && offset < DISP_PALETTE + PALETTE_SIZE * 4) {
+        s->palette[(offset - DISP_PALETTE) / 4] = value & 0xFFFFFF;
+        s->redraw = true;
+        return;
+    }
+
     switch (offset) {
     case DISP_CTRL:
         if ((value & CTRL_ENABLE) && !(s->ctrl & CTRL_ENABLE)) {
@@ -476,6 +607,7 @@ static void pbl_display_regs_write(void *opaque, hwaddr offset,
     case DISP_HEIGHT:
     case DISP_FORMAT:
     case DISP_FLAGS:
+    case DISP_PITCH:
         if (s->ctrl & CTRL_ENABLE) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "pebble-display: geometry written while enabled\n");
@@ -487,6 +619,8 @@ static void pbl_display_regs_write(void *opaque, hwaddr offset,
             s->new_height = value;
         } else if (offset == DISP_FORMAT) {
             s->new_format = value;
+        } else if (offset == DISP_PITCH) {
+            s->new_pitch = value;
         } else {
             s->new_round_mask = value & FLAG_ROUND;
         }
@@ -532,58 +666,6 @@ static const MemoryRegionOps pbl_display_regs_ops = {
     .valid.max_access_size = 4,
 };
 
-/* === Framebuffer memory access === */
-
-static uint64_t pbl_display_fb_read(void *opaque, hwaddr offset,
-                                     unsigned size)
-{
-    PblDisplay *s = opaque;
-
-    if (offset + size <= s->fb_size) {
-        switch (size) {
-        case 1:
-            return s->fb[offset];
-        case 2:
-            return lduw_le_p(&s->fb[offset]);
-        case 4:
-            return ldl_le_p(&s->fb[offset]);
-        default:
-            break;
-        }
-    }
-    return 0;
-}
-
-static void pbl_display_fb_write(void *opaque, hwaddr offset,
-                                  uint64_t value, unsigned size)
-{
-    PblDisplay *s = opaque;
-
-    if (offset + size <= s->fb_size) {
-        switch (size) {
-        case 1:
-            s->fb[offset] = value;
-            break;
-        case 2:
-            stw_le_p(&s->fb[offset], value);
-            break;
-        case 4:
-            stl_le_p(&s->fb[offset], value);
-            break;
-        default:
-            break;
-        }
-    }
-}
-
-static const MemoryRegionOps pbl_display_fb_ops = {
-    .read = pbl_display_fb_read,
-    .write = pbl_display_fb_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 1,
-    .valid.max_access_size = 4,
-};
-
 /* === Device lifecycle === */
 
 /* Global instance for external access */
@@ -608,14 +690,24 @@ static void pbl_display_vibe_tick(void *opaque)
 
 static void pbl_display_realize(DeviceState *dev, Error **errp)
 {
+    ERRP_GUARD();
     PblDisplay *s = PEBBLE_DISPLAY(dev);
 
     if (!pbl_display_geometry_valid(s->cfg_width, s->cfg_height,
-                                    s->cfg_format)) {
-        error_setg(errp, "unsupported geometry %ux%u, %u bpp", s->cfg_width,
+                                    s->cfg_format, 0)) {
+        error_setg(errp, "unsupported geometry %ux%u, format %u", s->cfg_width,
                    s->cfg_height, s->cfg_format);
         return;
     }
+
+    /* Region 1: framebuffer, of which the geometry uses the start */
+    memory_region_init_ram(&s->iomem_fb, OBJECT(dev), "pebble-display-fb",
+                           FB_REGION_SIZE, errp);
+    if (*errp) {
+        return;
+    }
+    s->fb = memory_region_get_ram_ptr(&s->iomem_fb);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem_fb);
 
     s_display_instance = s;
     s->vibe_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, pbl_display_vibe_tick, s);
@@ -642,11 +734,6 @@ static void pbl_display_init(Object *obj)
                           "pebble-display-regs", 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem_regs);
 
-    /* Region 1: framebuffer (sized to max, actual usage depends on format) */
-    memory_region_init_io(&s->iomem_fb, obj, &pbl_display_fb_ops, s,
-                          "pebble-display-fb", FB_REGION_SIZE);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem_fb);
-
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
@@ -661,6 +748,7 @@ static void pbl_display_reset(DeviceState *dev)
     s->bl_r = 0xFF;
     s->bl_g = 0xFF;
     s->bl_b = 0xFF;
+    memset(s->palette, 0, sizeof(s->palette));
     s->redraw = true;
 
     if (s->con) {
@@ -671,7 +759,7 @@ static void pbl_display_reset(DeviceState *dev)
 static const Property pbl_display_properties[] = {
     DEFINE_PROP_UINT32("width", PblDisplay, cfg_width, 200),
     DEFINE_PROP_UINT32("height", PblDisplay, cfg_height, 228),
-    DEFINE_PROP_UINT32("format", PblDisplay, cfg_format, FMT_8BPP),
+    DEFINE_PROP_UINT32("format", PblDisplay, cfg_format, FMT_XRGB2222),
     DEFINE_PROP_BOOL("sunlight", PblDisplay, sunlight, false),
 };
 

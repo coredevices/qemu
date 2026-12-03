@@ -54,7 +54,7 @@
 #define PBL_SYSCTRL_BASE        0x40007000
 #define PBL_DISPLAY_BASE        0x40008000
 #define PBL_DISPLAY_FB_BASE     0x50000000
-#define PBL_DISPLAY_FB_MAX      (128 * 1024) /* 128K max framebuffer */
+#define PBL_DISPLAY_FB_MAX      (4 * 1024 * 1024) /* 4M framebuffer region */
 #define PBL_EXTFLASH_CTRL_BASE  0x40010000
 #define PBL_EXTFLASH_SIZE       (32 * 1024 * 1024)  /* 32 MB */
 #define PBL_TOUCH_BASE          0x40011000
