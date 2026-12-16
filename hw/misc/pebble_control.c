@@ -22,17 +22,13 @@
 
 #include "qemu/osdep.h"
 #include "hw/sysbus.h"
-#include "hw/arm/stm32_common.h"
 #include "chardev/char.h"
 #include "chardev/char-fe.h"
 #include "qemu/timer.h"
 #include "qemu/sockets.h"
 #include "qapi/error.h"
 
-#include "pebble_control.h"
-#include "hw/arm/pebble.h"
-#include "hw/arm/pebble_simple_uart.h"
-#include "hw/arm/pebble_gpio.h"
+#include "hw/misc/pebble_control.h"
 
 //#define DEBUG_PEBBLE_CONTROL
 #ifdef DEBUG_PEBBLE_CONTROL
@@ -192,11 +188,8 @@ struct PebbleControl {
     uint8_t send_char_buf[PBLCONTROL_BUF_LEN];
     uint32_t send_char_bytes;    /* number of bytes avaialable in send_char_buf */
 
-    // True if this is a generic (non-STM32) UART connection
-    bool is_generic;
-
-    // For generic UART: the DeviceState pointer (PblSimpleUart)
-    DeviceState *generic_uart;
+    /* What takes the state of the buttons */
+    PebbleControlButtons buttons;
 };
 
 
@@ -222,11 +215,7 @@ static void pebble_control_button_msg_callback(PebbleControl *s, const uint8_t *
     }
 
     DPRINTF("%s: new button state: 0x%x\n", __func__, (int)hdr->button_state);
-    if (s->is_generic) {
-        pbl_gpio_set_button_state(hdr->button_state);
-    } else {
-        pebble_set_button_state(hdr->button_state);
-    }
+    s->buttons(hdr->button_state);
 }
 
 
@@ -417,7 +406,8 @@ static void pebble_control_consume_send_bytes(PebbleControl *s, uint32_t n)
 // This method gets passed to the UART's stm32_uart_set_write_handler(). This way
 //  we can intercept all writes that the UART sends to the front end and insure that
 //  we don't interrupt one mid-stream by sending a packet from QEMU
-static int pebble_control_write(void *opaque, const uint8_t *buf, int len) {
+int pebble_control_write(void *opaque, const uint8_t *buf, int len)
+{
     PebbleControl *s = (PebbleControl *)opaque;
 
     while (len) {
@@ -526,6 +516,10 @@ static void pebble_control_send_packet(PebbleControl *s, QemuProtocol protocol, 
 // Send a vibe notification to the host
 void pebble_control_send_vibe_notification(PebbleControl *s, bool on)
 {
+    if (!s) {
+        return;
+    }
+
     DPRINTF("%s: vibe %d\n", __func__, (int)on);
 
     QemuProtocolVibrationNotificationHeader hdr = {
@@ -535,82 +529,35 @@ void pebble_control_send_vibe_notification(PebbleControl *s, bool on)
 }
 
 // -----------------------------------------------------------------------------------
-PebbleControl *pebble_control_create(Chardev *chr, Stm32Uart *uart)
+PebbleControl *pebble_control_new(Chardev *chr, void *uart,
+                                  IOCanReadHandler *uart_can_read,
+                                  IOReadHandler *uart_read,
+                                  IOEventHandler *uart_event,
+                                  PebbleControlButtons buttons)
 {
     PebbleControl *s = g_malloc0(sizeof(PebbleControl));
 
-    if (chr) {
-        // Initialize our own CharBackend with the chardev
-        qemu_chr_fe_init(&s->chr, chr, &error_abort);
-        s->uart = uart;
+    // Initialize our own CharBackend with the chardev
+    qemu_chr_fe_init(&s->chr, chr, &error_abort);
+    s->uart = uart;
+    s->uart_chr_can_read = uart_can_read;
+    s->uart_chr_read = uart_read;
+    s->uart_chr_event = uart_event;
+    s->buttons = buttons;
 
-        // The timer we use to pump more data to the uart
-        s->target_send_timer = timer_new_ms(QEMU_CLOCK_HOST,
-                                  (QEMUTimerCB *)pebble_control_parse_receive_buffer, s);
+    // The timer we use to pump more data to the uart
+    s->target_send_timer = timer_new_ms(QEMU_CLOCK_HOST,
+                              (QEMUTimerCB *)pebble_control_parse_receive_buffer, s);
 
-        // Have the UART send writes to us
-        stm32_uart_set_write_handler(uart, s, pebble_control_write);
-
-        // Save away the receive handlers that the uart installed into chr
-        stm32_uart_get_rcv_handlers(uart, &s->uart_chr_can_read, &s->uart_chr_read, &s->uart_chr_event);
-
-        // Install our own receive handlers into the CharBackend
-        qemu_chr_fe_set_handlers(&s->chr,
-                        pebble_control_can_receive,
-                        pebble_control_receive,
-                        pebble_control_event,
-                        NULL,
-                        (void *)s,
-                        NULL,
-                        true);
-    }
+    // Install our own receive handlers into the CharBackend
+    qemu_chr_fe_set_handlers(&s->chr,
+                    pebble_control_can_receive,
+                    pebble_control_receive,
+                    pebble_control_event,
+                    NULL,
+                    (void *)s,
+                    NULL,
+                    true);
 
     return s;
-}
-
-// -----------------------------------------------------------------------------------
-PebbleControl *pebble_control_create_generic(Chardev *chr, DeviceState *uart)
-{
-    PebbleControl *s = g_malloc0(sizeof(PebbleControl));
-
-    if (chr && uart) {
-        s->is_generic = true;
-        s->generic_uart = uart;
-
-        // Initialize our own CharBackend with the chardev
-        qemu_chr_fe_init(&s->chr, chr, &error_abort);
-
-        // The timer we use to pump more data to the uart
-        s->target_send_timer = timer_new_ms(QEMU_CLOCK_HOST,
-                                  (QEMUTimerCB *)pebble_control_parse_receive_buffer, s);
-
-        // Have the simple UART send writes to us
-        pbl_uart_set_write_handler(uart, s, pebble_control_write);
-
-        // Get the UART's receive handlers for forwarding data to firmware
-        pbl_uart_get_rcv_handlers(uart, &s->uart_chr_can_read,
-                                  &s->uart_chr_read, &s->uart_chr_event);
-        s->uart = uart;
-
-        // Install our own receive handlers into the CharBackend
-        qemu_chr_fe_set_handlers(&s->chr,
-                        pebble_control_can_receive,
-                        pebble_control_receive,
-                        pebble_control_event,
-                        NULL,
-                        (void *)s,
-                        NULL,
-                        true);
-    }
-
-    return s;
-}
-
-// -----------------------------------------------------------------------------------
-// F7xx variant is not yet ported - stub for compilation
-PebbleControl *pebble_control_create_stm32f7xx(Chardev *chr, Stm32F7xxUart *uart)
-{
-    (void)chr;
-    (void)uart;
-    return NULL;
 }

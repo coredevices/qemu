@@ -63,9 +63,11 @@ jobs:
           # error dialog at dyld init) fails here instead of on user
           # machines. DYLD_* is set inside perl: it would be stripped when
           # exec'ing the SIP-protected perl binary itself.
-          perl -e '$ENV{DYLD_FALLBACK_LIBRARY_PATH} = "/var/empty";
-                   alarm 120; exec @ARGV or die "exec: $!"' \
-            ./dist/bin/qemu-pebble --version
+          for bin in qemu-pebble qemu-pebble-riscv32; do
+            perl -e '$ENV{DYLD_FALLBACK_LIBRARY_PATH} = "/var/empty";
+                     alarm 120; exec @ARGV or die "exec: $!"' \
+              "./dist/bin/$bin" -machine help | grep -q '^pebble '
+          done
 
       - name: Upload dist artifact
         uses: actions/upload-artifact@v7

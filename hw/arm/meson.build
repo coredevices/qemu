@@ -90,7 +90,7 @@ arm_common_ss.add(when: 'CONFIG_PEBBLE', if_true: files(
   'pebble.c',
   'pebble_robert.c',
   'pebble_silk.c',
-  'pebble_control.c',
+  'pebble_control_stm32.c',
   'pebble_stm32f4xx_soc.c',
   'pebble_stm32f2xx_soc.c',
 ))

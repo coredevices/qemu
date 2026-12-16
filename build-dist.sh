@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build script for Pebble QEMU fork.
-# Builds qemu-system-arm and bundles a relocatable distribution under ./dist.
+# Builds qemu-system-arm and qemu-system-riscv32 and bundles a relocatable
+# distribution under ./dist, as qemu-pebble and qemu-pebble-riscv32.
 #
 # Usage: bash build-dist.sh
 #
@@ -62,7 +63,7 @@ fi
 cd "${BUILD_DIR}"
 
 "${SCRIPT_DIR}/configure" \
-    --target-list=arm-softmmu \
+    --target-list=arm-softmmu,riscv32-softmmu \
     --python="${PYTHON}" \
     --enable-sdl \
     --disable-tools \
@@ -182,11 +183,11 @@ cd "${BUILD_DIR}"
     --disable-sndio 2>&1
 
 NPROC=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-ninja -j"${NPROC}" qemu-system-arm 2>&1
+ninja -j"${NPROC}" qemu-system-arm qemu-system-riscv32 2>&1
 
 echo ""
 echo "=== Build complete ==="
-echo "Binary: ${BUILD_DIR}/qemu-system-arm"
+echo "Binaries: ${BUILD_DIR}/qemu-system-arm ${BUILD_DIR}/qemu-system-riscv32"
 
 # === Bundle distributable ===
 DIST_DIR="${SCRIPT_DIR}/dist"
@@ -196,10 +197,12 @@ rm -rf "${DIST_DIR}"
 mkdir -p "${DIST_DIR}/bin"
 
 cp "${BUILD_DIR}/qemu-system-arm" "${DIST_DIR}/bin/qemu-pebble"
-strip "${DIST_DIR}/bin/qemu-pebble"
+cp "${BUILD_DIR}/qemu-system-riscv32" "${DIST_DIR}/bin/qemu-pebble-riscv32"
+BINARIES=("${DIST_DIR}/bin/qemu-pebble" "${DIST_DIR}/bin/qemu-pebble-riscv32")
+strip "${BINARIES[@]}"
 
 # Bundle data files (watch decorations) at the relocated CONFIG_QEMU_DATADIR
-# layout: dist/share/qemu/pebble-decorations/. qemu-pebble locates them at
+# layout: dist/share/qemu/pebble-decorations/. The binaries locate them at
 # runtime via get_relocated_path(CONFIG_QEMU_DATADIR).
 mkdir -p "${DIST_DIR}/share/qemu/pebble-decorations"
 cp "${SCRIPT_DIR}/pc-bios/pebble-decorations/"*.png \
@@ -211,23 +214,24 @@ mkdir -p "${DIST_DIR}/lib/pc-bios/keymaps"
 cp "${SCRIPT_DIR}/pc-bios/keymaps/"* "${DIST_DIR}/lib/pc-bios/keymaps/"
 
 if [ "$OS" = "Darwin" ]; then
-    BINARY="${DIST_DIR}/bin/qemu-pebble"
-    chmod u+w "$BINARY"
+    for BINARY in "${BINARIES[@]}"; do
+        chmod u+w "$BINARY"
 
-    # Third-party libraries are linked statically (build-static-deps.sh),
-    # so nothing is bundled and only macOS system libraries/frameworks
-    # may remain. Anything else means a dependency leaked in dynamically
-    # and the binary would break on machines without it.
-    leftover="$(otool -L "$BINARY" | tail -n +2 | awk '{print $1}' \
-        | grep -Ev '^(/usr/lib/|/System/)' || true)"
-    if [ -n "${leftover}" ]; then
-        echo "ERROR: binary references non-system libraries:" >&2
-        echo "${leftover}" >&2
-        exit 1
-    fi
+        # Third-party libraries are linked statically (build-static-deps.sh),
+        # so nothing is bundled and only macOS system libraries/frameworks
+        # may remain. Anything else means a dependency leaked in dynamically
+        # and the binary would break on machines without it.
+        leftover="$(otool -L "$BINARY" | tail -n +2 | awk '{print $1}' \
+            | grep -Ev '^(/usr/lib/|/System/)' || true)"
+        if [ -n "${leftover}" ]; then
+            echo "ERROR: ${BINARY} references non-system libraries:" >&2
+            echo "${leftover}" >&2
+            exit 1
+        fi
 
-    codesign --force --sign - "$BINARY"
-    echo "  statically linked; re-signed binary"
+        codesign --force --sign - "$BINARY"
+    done
+    echo "  statically linked; re-signed binaries"
 else
     # Linux: no libs bundled — users install runtime deps via their package
     # manager (see Prerequisites at the top of this script).
@@ -236,7 +240,7 @@ fi
 
 echo ""
 echo "=== Distributable ready ==="
-echo "  ${DIST_DIR}/bin/qemu-pebble"
+printf '  %s\n' "${BINARIES[@]}"
 if [ -d "${DIST_DIR}/lib" ]; then
     echo "  ${DIST_DIR}/lib/"
 fi

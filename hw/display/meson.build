@@ -149,5 +149,5 @@ modules += { 'hw-display': hw_display_modules }
 system_ss.add(when: 'CONFIG_PEBBLE', if_true: files(
   'pebble_snowy_display.c',
   'pebble_sm_lcd.c',
-  'pebble_display.c',
 ))
+system_ss.add(when: 'CONFIG_PEBBLE_DEVICES', if_true: files('pebble_display.c'))
