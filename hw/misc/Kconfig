@@ -235,4 +235,8 @@ config IOSB
 config XLNX_VERSAL_TRNG
     bool
 
+config PEBBLE_DEVICES
+    bool
+    select CMSDK_APB_WATCHDOG
+
 source macio/Kconfig

@@ -162,7 +162,9 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
 # HPPA devices
 system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
 
-system_ss.add(when: 'CONFIG_PEBBLE', if_true: files(
+system_ss.add(when: 'CONFIG_PEBBLE_DEVICES', if_true: files(
+  'pebble_devices.c',
+  'pebble_control.c',
   'pebble_simple_uart.c',
   'pebble_sysctrl.c',
   'pebble_rtc.c',
@@ -170,9 +172,6 @@ system_ss.add(when: 'CONFIG_PEBBLE', if_true: files(
   'pebble_extflash.c',
   'pebble_touch.c',
   'pebble_audio.c',
-))
-
-system_ss.add(when: 'CONFIG_PEBBLE', if_true: files(
   'pebble_null_input.c',
 ))
 

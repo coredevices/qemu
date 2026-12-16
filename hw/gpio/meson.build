@@ -21,4 +21,4 @@ system_ss.add(when: 'CONFIG_PCF8574', if_true: files('pcf8574.c'))
 
 system_ss.add(when: 'CONFIG_PEBBLE', if_true: files('stm32_pebble_gpio.c'))
 
-system_ss.add(when: 'CONFIG_PEBBLE', if_true: files('pebble_gpio.c'))
+system_ss.add(when: 'CONFIG_PEBBLE_DEVICES', if_true: files('pebble_gpio.c'))
