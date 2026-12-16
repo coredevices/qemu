@@ -82,14 +82,14 @@
             installPhase = ''
               runHook preInstall
               mkdir -p $out/dist/bin $out/dist/lib
-              cp dist/bin/qemu-pebble $out/dist/bin/
-              chmod u+w $out/dist/bin/qemu-pebble
+              cp dist/bin/qemu-pebble dist/bin/qemu-pebble-riscv32 $out/dist/bin/
+              chmod u+w $out/dist/bin/*
             '' + lib.optionalString stdenv.hostPlatform.isDarwin ''
               # Recursively collect all Nix store dylib deps
               changed=true
               while $changed; do
                 changed=false
-                for file in $out/dist/bin/qemu-pebble $out/dist/lib/*.dylib; do
+                for file in $out/dist/bin/* $out/dist/lib/*.dylib; do
                   [ -f "$file" ] || continue
                   for dep in $(otool -L "$file" | awk '/^\t.*\/nix\/store/ {print $1}'); do
                     libname=$(basename "$dep")
@@ -103,23 +103,22 @@
               done
 
               # Rewrite all references to use relative paths
-              for file in $out/dist/bin/qemu-pebble $out/dist/lib/*.dylib; do
+              for file in $out/dist/bin/* $out/dist/lib/*.dylib; do
                 [ -f "$file" ] || continue
                 for dep in $(otool -L "$file" | awk '/^\t.*\/nix\/store/ {print $1}'); do
                   libname=$(basename "$dep")
-                  if [ "$file" = "$out/dist/bin/qemu-pebble" ]; then
+                  if [ "$(dirname "$file")" = "$out/dist/bin" ]; then
                     install_name_tool -change "$dep" "@executable_path/../lib/$libname" "$file"
                   else
                     install_name_tool -change "$dep" "@loader_path/$libname" "$file"
                   fi
                 done
-                if [ "$file" != "$out/dist/bin/qemu-pebble" ]; then
+                if [ "$(dirname "$file")" != "$out/dist/bin" ]; then
                   install_name_tool -id "@loader_path/$(basename "$file")" "$file"
                 fi
               done
 
-              /usr/bin/codesign --force --sign - $out/dist/bin/qemu-pebble
-              for lib in $out/dist/lib/*.dylib; do
+              for lib in $out/dist/bin/* $out/dist/lib/*.dylib; do
                 /usr/bin/codesign --force --sign - "$lib"
               done
             '' + lib.optionalString stdenv.hostPlatform.isLinux ''
@@ -127,7 +126,7 @@
               changed=true
               while $changed; do
                 changed=false
-                for file in $out/dist/bin/qemu-pebble $out/dist/lib/*.so*; do
+                for file in $out/dist/bin/* $out/dist/lib/*.so*; do
                   [ -f "$file" ] || continue
                   for dep in $(ldd "$file" 2>/dev/null | awk '$3 ~ /\/nix\/store/ && $3 !~ /glibc/ {print $3}'); do
                     libname=$(basename "$dep")
@@ -140,15 +139,17 @@
                 done
               done
 
-              patchelf --set-rpath '$ORIGIN/../lib' $out/dist/bin/qemu-pebble
               for lib in $out/dist/lib/*.so*; do
                 patchelf --set-rpath '$ORIGIN' "$lib" 2>/dev/null || true
               done
-              patchelf --set-interpreter ${
-                if stdenv.hostPlatform.isx86_64
-                then "/lib64/ld-linux-x86-64.so.2"
-                else "/lib/ld-linux-aarch64.so.1"
-              } $out/dist/bin/qemu-pebble
+              for bin in $out/dist/bin/*; do
+                patchelf --set-rpath '$ORIGIN/../lib' "$bin"
+                patchelf --set-interpreter ${
+                  if stdenv.hostPlatform.isx86_64
+                  then "/lib64/ld-linux-x86-64.so.2"
+                  else "/lib/ld-linux-aarch64.so.1"
+                } "$bin"
+              done
             '' + ''
               # Remove lib dir if empty (nothing was bundled)
               rmdir $out/dist/lib 2>/dev/null || true
